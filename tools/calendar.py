@@ -119,6 +119,43 @@ async def _log_calendar_success(
         return
 
 
+async def _log_cancellation(session: BookingSession, slot) -> None:
+    """Append a row to the CancelLog tab when a booking is cancelled.
+
+    Best-effort: failures are swallowed so a sheets outage never blocks the
+    cancellation itself (the calendar removal is the source of truth).
+    """
+    if not session.caller_phone:
+        return
+
+    now = datetime.now(tz=_STUDIO_TZ)
+    notice = slot.start - now
+    notice_hours = round(notice.total_seconds() / 3600, 1)
+
+    display_name = session.caller_name
+    if not display_name:
+        phone_n = normalize_phone(session.caller_phone)
+        for b in slot.booked:
+            if normalize_phone(b.phone) == phone_n and b.name:
+                display_name = b.name
+                break
+
+    try:
+        client = get_sheets_client()
+        await client.append_cancel_row(
+            session.caller_phone,
+            {
+                "name": display_name or "",
+                "class_type": slot.class_type,
+                "class_date": slot.start.date().isoformat(),
+                "class_time": slot.start.strftime("%H:%M"),
+                "notice_hours": notice_hours,
+            },
+        )
+    except Exception:
+        return
+
+
 # ---------------------------------------------------------------------------
 # check_slot
 # ---------------------------------------------------------------------------
@@ -480,6 +517,7 @@ async def cancel_booking(
         await client.remove_booking(slot, phone_n)
         session.booking_confirmed = False
         await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(slot)}.")
+        await _log_cancellation(session, slot)
         return f"Cancelled the booking for {format_slot_line(slot)}."
 
     if session.existing_bookings and len(session.existing_bookings) == 1:
@@ -492,6 +530,7 @@ async def cancel_booking(
             await client.remove_booking(match, phone_n)
             session.booking_confirmed = False
             await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(match)}.")
+            await _log_cancellation(session, match)
             return f"Cancelled the booking for {format_slot_line(match)}."
 
     if session.existing_bookings and len(session.existing_bookings) > 1:
@@ -510,4 +549,5 @@ async def cancel_booking(
     await client.remove_booking(current, phone_n)
     session.booking_confirmed = False
     await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(current)}.")
+    await _log_cancellation(session, current)
     return f"Cancelled the booking for {format_slot_line(current)}."

@@ -18,6 +18,9 @@ CONTACTS_RANGE = f"{CONTACTS_TAB}!A:J"
 CALLLOG_TAB = "CallLog"
 CALLLOG_RANGE = f"{CALLLOG_TAB}!A:H"
 
+CANCELLOG_TAB = "CancelLog"
+CANCELLOG_RANGE = f"{CANCELLOG_TAB}!A:G"
+
 COLUMNS = (
     "phone",
     "name",
@@ -40,6 +43,16 @@ CALLLOG_COLUMNS = (
     "priority",
     "callback_required",
     "notes",
+)
+
+CANCELLOG_COLUMNS = (
+    "timestamp",
+    "phone",
+    "name",
+    "class_type",
+    "class_date",
+    "class_time",
+    "notice_hours",
 )
 
 
@@ -209,6 +222,40 @@ class GoogleSheetsClient:
             self._service.spreadsheets().values().append(
                 spreadsheetId=self._sheet_id,
                 range=CALLLOG_RANGE,
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body=body,
+            ).execute()
+
+        await self._run(_append)
+
+    async def append_cancel_row(
+        self,
+        phone: str,
+        fields: dict[str, Any],
+    ) -> None:
+        """Append one row to the CancelLog tab — one entry per cancellation.
+
+        Like CallLog, this is append-only: every cancellation gets its own row so
+        the studio can see who cancelled what, when, and with how much notice.
+        """
+        phone_n = normalize_phone(phone)
+        row_dict: dict[str, Any] = {
+            "timestamp": _now_iso(),
+            "phone": phone_n,
+            "name": fields.get("name", ""),
+            "class_type": fields.get("class_type", ""),
+            "class_date": fields.get("class_date", ""),
+            "class_time": fields.get("class_time", ""),
+            "notice_hours": fields.get("notice_hours", ""),
+        }
+        row_values = [str(row_dict.get(col, "") or "") for col in CANCELLOG_COLUMNS]
+
+        def _append():
+            body = {"values": [row_values]}
+            self._service.spreadsheets().values().append(
+                spreadsheetId=self._sheet_id,
+                range=CANCELLOG_RANGE,
                 valueInputOption="RAW",
                 insertDataOption="INSERT_ROWS",
                 body=body,
