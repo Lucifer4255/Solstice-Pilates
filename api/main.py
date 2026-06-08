@@ -1,5 +1,8 @@
 """FastAPI app — lifespan, CORS, Logfire, chat route, static UI."""
 
+import utils.http_session
+import utils.transport
+import utils.session
 from contextlib import asynccontextmanager
 from pathlib import Path
 

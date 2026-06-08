@@ -23,7 +23,6 @@ _TOOL_DISPATCH: dict[str, Any] = {
     "reschedule": _cal.reschedule,
     "cancel_booking": _cal.cancel_booking,
     "get_caller_history": _sheets.get_caller_history,
-    "log_call": _sheets.log_call,
     "escalate_to_human": _escalate.escalate_to_human,
 }
 

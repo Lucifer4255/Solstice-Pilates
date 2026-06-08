@@ -7,6 +7,7 @@ from pydantic_ai import RunContext
 
 from agent.models import BookingSession
 import tools.calendar as _cal
+from tools.calendar import CancelTarget
 
 
 @_core._agent.tool
@@ -124,21 +125,40 @@ async def cancel_booking(
     time_value: str | None = None,
     caller_phone: str | None = None,
     caller_name: str | None = None,
+    cancel_all: bool = False,
+    bookings: list[CancelTarget] | None = None,
 ) -> str:
-    """Cancel the caller's existing class booking.
+    """Cancel the caller's existing class booking(s).
 
     Call this when the caller wants to cancel or remove a booking.
     Do NOT call `check_slot` for a cancellation — `cancel_booking` finds the slot itself.
     The caller's phone number is required to locate their booking; if you do not already
     have it, ask the caller first and pass it as `caller_phone`.
-    If date and time are provided, cancels that specific slot. Otherwise finds their
-    next upcoming booking automatically.
+
+    Choosing what to cancel (pick ONE of these):
+    - One specific booking: pass its date_value + time_value.
+    - Several specific bookings (e.g. "cancel tomorrow's and Thursday's"): pass `bookings`,
+      a list of {date, time} you resolve from lookup_existing_bookings — one entry per
+      booking to cancel. Resolve relative dates ("tomorrow", "Thursday") to YYYY-MM-DD
+      first. This cancels them all in a single call and returns a combined result.
+    - Every booking the caller has: set cancel_all=True.
+    - Caller has exactly one booking and no date given: omit all of the above — it
+      auto-finds the single booking.
+
+    If the caller has multiple bookings and you give no selection, the tool lists them
+    so you can ask which one(s).
 
     Args:
-        date_value: Date of the booking to cancel in YYYY-MM-DD format. Omit to auto-find.
-        time_value: Time of the booking to cancel, e.g. '6pm'. Omit to auto-find.
+        date_value: Date of a single booking to cancel in YYYY-MM-DD format. Omit to auto-find.
+        time_value: Time of a single booking to cancel, e.g. '6pm'. Omit to auto-find.
         caller_phone: The caller's phone number — REQUIRED. Pass it explicitly the first
             time you call this tool so the lookup can find their existing booking.
         caller_name: The caller's name, optional.
+        cancel_all: Set True to cancel ALL of the caller's upcoming bookings at once.
+        bookings: List of specific bookings to cancel, each with `date` (YYYY-MM-DD),
+            `time` (e.g. '6pm'), and optional `class_type`. Use for cancelling several
+            specific bookings at once.
     """
-    return await _cal.cancel_booking(ctx.deps, date_value, time_value, caller_phone, caller_name)
+    return await _cal.cancel_booking(
+        ctx.deps, date_value, time_value, caller_phone, caller_name, cancel_all, bookings
+    )

@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from pydantic import BaseModel
+
 _STUDIO_TZ = ZoneInfo("America/Los_Angeles")
 
 from agent.models import BookingSession
@@ -487,12 +489,70 @@ async def reschedule(
 # cancel_booking
 # ---------------------------------------------------------------------------
 
+async def _cancel_slot(client, session: BookingSession, slot, phone_n: str) -> str:
+    """Remove the caller from one slot, log it, and return the slot line."""
+    line = format_slot_line(slot)
+    await client.remove_booking(slot, phone_n)
+    session.booking_confirmed = False
+    await _log_calendar_success(session, "cancel", f"Cancelled booking for {line}.")
+    await _log_cancellation(session, slot)
+    return line
+
+
+class CancelTarget(BaseModel):
+    """One booking the caller wants cancelled, as picked by the agent.
+
+    The agent fills these from lookup_existing_bookings (or what the caller named),
+    resolving phrases like "tomorrow" / "Thursday" to a concrete date first.
+    """
+
+    date: str  # YYYY-MM-DD
+    time: str  # "18:00", "6pm", etc.
+    class_type: str | None = None  # only needed to disambiguate same-time classes
+
+
+async def _find_booked_slot(
+    client,
+    phone_n: str,
+    date_str: str,
+    time_str: str,
+    class_type: str | None = None,
+):
+    """Find the caller's booked slot at a date+time.
+
+    Matches on date + time, which uniquely identifies a caller's booking (you can't
+    hold two slots at once). class_type only disambiguates sibling classes at the same
+    time, never required — a stale class_type never blocks a cancel.
+    Returns (slot, error): a hard error means bad input; (None, None) means not found.
+    """
+    try:
+        day = date.fromisoformat(date_str)
+    except ValueError:
+        return None, f"'{date_str}' isn't a valid date — I need YYYY-MM-DD."
+    parsed = parse_time_string(time_str)
+    if parsed is None:
+        return None, f"'{time_str}' isn't a valid time like 6pm or 18:00."
+    hour, minute = parsed
+
+    target_dt = studio_datetime(day, hour, minute)
+    candidates = await client.list_class_slots(target_dt, target_dt + timedelta(minutes=1))
+    booked = [s for s in candidates if any(normalize_phone(b.phone) == phone_n for b in s.booked)]
+    if not booked:
+        return None, None
+    if class_type and len(booked) > 1:
+        ct = class_type.strip().title()
+        booked = [s for s in booked if s.class_type == ct] or booked
+    return booked[0], None
+
+
 async def cancel_booking(
     session: BookingSession,
     date_value: str | None = None,
     time_value: str | None = None,
     caller_phone: str | None = None,
     caller_name: str | None = None,
+    cancel_all: bool = False,
+    bookings: list[CancelTarget] | None = None,
 ) -> str:
     _merge_booking_fields(
         session,
@@ -507,18 +567,60 @@ async def cancel_booking(
     client = get_calendar_client()
     phone_n = normalize_phone(session.caller_phone)
 
-    if session.preferred_date and session.preferred_time and session.class_type:
-        slot, error = await _resolve_target_slot(session)
+    # Cancel every upcoming booking under this phone — "cancel all my classes".
+    if cancel_all:
+        search_start = studio_datetime(date.today(), 0)
+        search_end = studio_datetime(date.today() + timedelta(days=60), 23, 59)
+        slots = await client.list_bookings_by_phone(session.caller_phone, search_start, search_end)
+        if not slots:
+            return "I couldn't find any bookings for that phone number."
+        lines = [await _cancel_slot(client, session, s, phone_n) for s in slots]
+        session.existing_bookings = []
+        if len(lines) == 1:
+            return f"Cancelled the booking for {lines[0]}."
+        return f"Cancelled all {len(lines)} bookings: {'; '.join(lines)}."
+
+    # A set of specific bookings the agent selected — "cancel tomorrow's and Thursday's".
+    if bookings:
+        targets = [
+            b if isinstance(b, CancelTarget) else CancelTarget.model_validate(b)
+            for b in bookings
+        ]
+        cancelled: list[str] = []
+        missing: list[str] = []
+        for t in targets:
+            slot, error = await _find_booked_slot(client, phone_n, t.date, t.time, t.class_type)
+            if error:
+                missing.append(error)
+            elif slot is None:
+                missing.append(f"{t.time} on {t.date}")
+            else:
+                cancelled.append(await _cancel_slot(client, session, slot, phone_n))
+        if cancelled:
+            session.existing_bookings = None  # stale after a bulk cancel; force re-lookup
+        parts: list[str] = []
+        if cancelled:
+            verb = "Cancelled" if len(cancelled) == 1 else f"Cancelled {len(cancelled)} bookings"
+            parts.append(f"{verb}: {'; '.join(cancelled)}.")
+        if missing:
+            parts.append(f"Couldn't find: {', '.join(missing)}.")
+        if not parts:
+            return "I couldn't find any of those bookings under that phone number."
+        return " ".join(parts)
+
+    # A single specific booking identified by date + time.
+    if date_value or time_value:
+        if not (session.preferred_date and session.preferred_time):
+            return "I need both a date and a time to cancel a specific booking."
+        slot, error = await _find_booked_slot(
+            client, phone_n, session.preferred_date, session.preferred_time, session.class_type
+        )
         if error:
             return error
-        assert slot is not None
-        if not any(normalize_phone(b.phone) == phone_n for b in slot.booked):
-            return "I don't see a booking for that phone number in that class."
-        await client.remove_booking(slot, phone_n)
-        session.booking_confirmed = False
-        await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(slot)}.")
-        await _log_cancellation(session, slot)
-        return f"Cancelled the booking for {format_slot_line(slot)}."
+        if slot is None:
+            return "I don't see a booking for that phone number at that date and time."
+        line = await _cancel_slot(client, session, slot, phone_n)
+        return f"Cancelled the booking for {line}."
 
     if session.existing_bookings and len(session.existing_bookings) == 1:
         only = session.existing_bookings[0]
@@ -527,18 +629,18 @@ async def cancel_booking(
         candidates = await client.list_class_slots(target_dt, target_dt + timedelta(minutes=1))
         match = next((s for s in candidates if s.event_id == only.get("event_id")), None)
         if match is not None:
-            await client.remove_booking(match, phone_n)
-            session.booking_confirmed = False
-            await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(match)}.")
-            await _log_cancellation(session, match)
-            return f"Cancelled the booking for {format_slot_line(match)}."
+            line = await _cancel_slot(client, session, match, phone_n)
+            return f"Cancelled the booking for {line}."
 
     if session.existing_bookings and len(session.existing_bookings) > 1:
         options = ", ".join(
             f"{b.get('class_type')} {b.get('time')} on {b.get('date')}"
             for b in session.existing_bookings
         )
-        return f"You have multiple bookings — which one should I cancel? Options: {options}."
+        return (
+            "You have multiple bookings — tell me which one(s) to cancel, "
+            f"or say cancel all. Options: {options}."
+        )
 
     search_start = studio_datetime(date.today(), 0)
     search_end = studio_datetime(date.today() + timedelta(days=60), 23, 59)
@@ -546,8 +648,5 @@ async def cancel_booking(
     if current is None:
         return "I couldn't find an existing booking for that phone number."
 
-    await client.remove_booking(current, phone_n)
-    session.booking_confirmed = False
-    await _log_calendar_success(session, "cancel", f"Cancelled booking for {format_slot_line(current)}.")
-    await _log_cancellation(session, current)
-    return f"Cancelled the booking for {format_slot_line(current)}."
+    line = await _cancel_slot(client, session, current, phone_n)
+    return f"Cancelled the booking for {line}."
